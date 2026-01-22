@@ -32,6 +32,7 @@ dependencies = [
     "rich>=13.7.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
+    "requests>=2.31.0",
 ]
 
 [project.optional-dependencies]
@@ -42,7 +43,7 @@ dev = [
 ]
 
 [project.scripts]
-nl = "nl.cli:main"
+neo-levi = "nl.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/nhudson99/neo-levi"

@@ -5,7 +5,7 @@ Handles settings, environment variables, and user preferences.
 """
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,13 +23,18 @@ class Config(BaseSettings):
 
     # LLM Configuration
     ollama_url: str = Field(
-        default="http://localhost:11434",
+        default="http://192.168.1.191:11434",
         description="Ollama API endpoint URL",
     )
     
     default_model: str = Field(
-        default="llama3.2",
+        default="phi3:mini",
         description="Default LLM model for chat interactions",
+    )
+    
+    ollama_timeout: int = Field(
+        default=300,
+        description="Timeout in seconds for Ollama API requests",
     )
     
     # Shell Configuration
@@ -60,5 +65,22 @@ class Config(BaseSettings):
         return self.config_dir
 
 
-# Global configuration instance
-config = Config()
+def _get_env_files() -> List[Path]:
+    """Return a prioritized list of .env files to load.
+
+    Order:
+    1. Current working directory (project-local overrides)
+    2. User config directory (~/.neo-leviathan/.env)
+    """
+    cwd_env = Path.cwd() / ".env"
+    user_env = (Path.home() / ".neo-leviathan" / ".env")
+    files: List[Path] = []
+    if cwd_env.exists():
+        files.append(cwd_env)
+    if user_env.exists():
+        files.append(user_env)
+    return files
+
+
+# Global configuration instance (loads from env vars and discovered .env files)
+config = Config(_env_file=_get_env_files() or None, _env_file_encoding="utf-8")

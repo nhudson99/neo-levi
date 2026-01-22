@@ -43,7 +43,7 @@ pip install -e ".[dev]"
 Simply run:
 
 ```bash
-nl
+neo-levi
 ```
 
 This opens the Neo Leviathan interactive shell with a custom prompt and rich interface.
