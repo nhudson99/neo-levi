@@ -174,57 +174,242 @@ def _chat_or_command_handler(line: str) -> None:
 If the user request is actionable, you MUST:
 1. Emit a CREATE_TASK action with a clear title and description
 2. Emit a TODO_LIST action with specific, measurable subtasks
-3. Use this format: <action type="CREATE_TASK" title="..." description="..."></action>
-4. Then: <action type="TODO_LIST" task_id="task_N" items='[{"title": "...", "status": "pending"}, ...]'></action>
+3. You MAY emit EXECUTE_COMMAND to run a shell command when needed
+4. You MAY emit UPDATE_TODO to advance checklist progress
+5. When all steps are done, emit COMPLETE_TASK to mark the task finished and allow new tasks
+6. When proposing EXECUTE_COMMAND that might take long (scans, installs, large outputs), emphasize speed and accuracy: choose fast/safe flags, narrow scope, and avoid redundant work.
+7. Formats:
+    - <action type=\"CREATE_TASK\" title=\"...\" description=\"...\"></action>
+    - <action type=\"TODO_LIST\" task_id=\"task_N\" items='[{\"title\": \"...\", \"status\": \"pending\"}, ...]'></action>
+    - <action type=\"EXECUTE_COMMAND\" command=\"...\"></action>
+    - <action type=\"UPDATE_TODO\" task_id=\"task_N\" todo_id=\"todo_M\" status=\"completed\"></action>
+    - <action type=\"COMPLETE_TASK\" task_id=\"task_N\"></action>
 
 If the request is just a question or conversation, respond normally without creating a task."""
             system_prompt = SYSTEM_PROMPT + task_instruction
         
-        payload = {
-            "model": config.default_model,
-            "prompt": user_prompt,
-            "system": system_prompt,
-            "stream": True,
-            "temperature": 0.7,
-        }
+        def _stream_llm(prompt_text: str, sys_prompt: str) -> str:
+            """Call LLM with streaming; return full text or empty string on failure."""
+            payload = {
+                "model": config.default_model,
+                "prompt": prompt_text,
+                "system": sys_prompt,
+                "stream": True,
+                "temperature": 0.7,
+            }
 
-        if not state.is_auto_mode():
-            console.print(f"[dim]Connecting to {config.ollama_url}...[/dim]\n")
+            # Show a spinner while we wait for the LLM response
+            with console.status("[bold green]Thinking...", spinner="dots12"):
+                resp = requests.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    stream=True,
+                    timeout=config.ollama_timeout,
+                )
 
-        response = requests.post(
-            url,
-            json=payload,
-            headers=headers,
-            stream=True,
-            timeout=config.ollama_timeout,
-        )
+            if resp.status_code != 200:
+                error_msg = f"Error: {resp.status_code} - {resp.text}"
+                if state.is_auto_mode():
+                    console.print(json.dumps({"actions": [], "chat": error_msg}, ensure_ascii=False))
+                else:
+                    console.print(f"[red]{error_msg}[/red]")
+                return ""
 
-        if response.status_code != 200:
-            error_msg = f"Error: {response.status_code} - {response.text}"
-            if state.is_auto_mode():
-                console.print(json.dumps({"actions": [], "chat": error_msg}, ensure_ascii=False))
-            else:
-                console.print(f"[red]{error_msg}[/red]")
+            chunks_local: list[str] = []
+            for resp_line in resp.iter_lines():
+                if not resp_line:
+                    continue
+                try:
+                    data_line = json.loads(resp_line)
+                except json.JSONDecodeError:
+                    continue
+                text_piece = data_line.get("response")
+                if text_piece:
+                    chunks_local.append(text_piece)
+
+            return "".join(chunks_local).strip()
+
+        def _execute_command_streaming(cmd: str) -> dict:
+            """Execute a shell command, stream output to console, and capture sample for LLM feedback."""
+            import subprocess
+
+            output_lines: list[str] = []
+            max_capture_chars = 8000
+            captured_len = 0
+
+            try:
+                process = subprocess.Popen(
+                    cmd,
+                    shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+
+                # Stream stdout
+                if process.stdout:
+                    for line in process.stdout:
+                        console.print(line, end="")
+                        if captured_len < max_capture_chars:
+                            output_lines.append(line)
+                            captured_len += len(line)
+
+                # After process completes, capture any remaining stderr
+                process.wait()
+                if process.stderr:
+                    remaining_err = process.stderr.read()
+                    if remaining_err:
+                        console.print(f"[yellow]{remaining_err}[/yellow]", end="")
+                        if captured_len < max_capture_chars:
+                            output_lines.append(remaining_err)
+                            captured_len += len(remaining_err)
+
+                return {
+                    "exit_code": process.returncode,
+                    "output_sample": "".join(output_lines)[-max_capture_chars:],
+                }
+            except Exception as e:
+                return {"exit_code": -1, "error": str(e), "output_sample": ""}
+
+        def _process_actions(parsed_actions: list, actions_log: list) -> None:
+            """Execute parsed actions and append results to actions_log."""
+            for action in parsed_actions:
+                if action.get("name") == "CREATE_TASK":
+                    params = action.get("params", {})
+                    # If a task is already active, avoid duplicating
+                    existing_id = state.get_active_task_id()
+                    if existing_id:
+                        actions_log.append({
+                            "name": "CREATE_TASK",
+                            "params": params,
+                            "result": {
+                                "ignored": True,
+                                "reason": "Task already active",
+                                "task_id": existing_id,
+                            },
+                        })
+                    else:
+                        task = create_task(
+                            params.get("title", "Untitled Task"),
+                            params.get("description", "")
+                        )
+                        state.set_active_task_id(task.id)
+                        actions_log.append({
+                            "name": "CREATE_TASK",
+                            "params": params,
+                            "result": {
+                                "task_id": task.id,
+                                "task_title": task.title,
+                                "created_at": task.created_at,
+                                "status": task.status,
+                                "todo_items": task.to_dict()["todo_items"],
+                            },
+                        })
+                elif action.get("name") == "TODO_LIST":
+                    params = action.get("params", {})
+                    task_id = params.get("task_id", "")
+                    items = params.get("items", [])
+
+                    task = get_task(task_id)
+                    if task:
+                        task.set_todo_items(items)
+                        actions_log.append({
+                            "name": "TODO_LIST",
+                            "params": params,
+                            "result": {
+                                "task_id": task.id,
+                                "updated": True,
+                                "todo_items": task.to_dict()["todo_items"],
+                            },
+                        })
+                    else:
+                        actions_log.append({
+                            "name": "TODO_LIST",
+                            "params": params,
+                            "result": {
+                                "task_id": task_id,
+                                "updated": False,
+                                "error": "Task not found",
+                            },
+                        })
+                elif action.get("name") == "EXECUTE_COMMAND":
+                    params = action.get("params", {})
+                    cmd = params.get("command", "").strip()
+                    if not cmd:
+                        actions_log.append({
+                            "name": "EXECUTE_COMMAND",
+                            "params": params,
+                            "result": {"error": "Empty command"},
+                        })
+                    else:
+                        console.print(f"[dim]Executing: {cmd}[/dim]")
+                        result = _execute_command_streaming(cmd)
+                        actions_log.append({
+                            "name": "EXECUTE_COMMAND",
+                            "params": params,
+                            "result": result,
+                        })
+                elif action.get("name") == "UPDATE_TODO":
+                    params = action.get("params", {})
+                    task_id = params.get("task_id", "")
+                    todo_id = params.get("todo_id", "")
+                    status_val = params.get("status", "")
+                    task = get_task(task_id)
+                    if not task:
+                        actions_log.append({
+                            "name": "UPDATE_TODO",
+                            "params": params,
+                            "result": {
+                                "updated": False,
+                                "error": "Task not found",
+                            },
+                        })
+                    else:
+                        ok = task.update_todo_item_status(todo_id, status_val)
+                        actions_log.append({
+                            "name": "UPDATE_TODO",
+                            "params": params,
+                            "result": {
+                                "updated": ok,
+                                "todo_items": task.to_dict()["todo_items"],
+                            },
+                        })
+                elif action.get("name") == "COMPLETE_TASK":
+                    params = action.get("params", {})
+                    task_id = params.get("task_id", "")
+                    task = get_task(task_id)
+                    if not task:
+                        actions_log.append({
+                            "name": "COMPLETE_TASK",
+                            "params": params,
+                            "result": {
+                                "completed": False,
+                                "error": "Task not found",
+                            },
+                        })
+                    else:
+                        task.status = "completed"
+                        # Clear active task if this is the active one
+                        if state.get_active_task_id() == task_id:
+                            state.clear_active_task()
+                        actions_log.append({
+                            "name": "COMPLETE_TASK",
+                            "params": params,
+                            "result": {
+                                "completed": True,
+                                "task_id": task.id,
+                                "final_status": task.status,
+                            },
+                        })
+
+        # First LLM call with user prompt
+        full_text = _stream_llm(user_prompt, system_prompt)
+        if not full_text:
             return
 
-        chunks = []
-        for resp_line in response.iter_lines():
-            if not resp_line:
-                continue
-            try:
-                data = json.loads(resp_line)
-            except json.JSONDecodeError:
-                continue
-            text = data.get("response")
-            if text:
-                chunks.append(text)
-
-        full_text = "".join(chunks).strip()
-
-        # Parse actions from AI response
         parsed_actions = parse_actions_from_response(full_text)
-        
-        # Extract clean text (without action markers)
         display_text = extract_clean_text(full_text)
 
         actions_data = []
@@ -235,55 +420,27 @@ If the request is just a question or conversation, respond normally without crea
                     "result": {"installed_tools": _installed_tools()},
                 }
             ]
-            
-            # Process actions
-            for action in parsed_actions:
-                if action["name"] == "CREATE_TASK":
-                    params = action.get("params", {})
-                    task = create_task(
-                        params.get("title", "Untitled Task"),
-                        params.get("description", "")
-                    )
-                    # Automatically set this as the active task
-                    state.set_active_task_id(task.id)
-                    actions_data.append({
-                        "name": "CREATE_TASK",
-                        "params": params,
-                        "result": {
-                            "task_id": task.id,
-                            "task_title": task.title,
-                            "created_at": task.created_at,
-                            "status": task.status,
-                            "todo_items": task.to_dict()["todo_items"]
-                        }
-                    })
-                elif action["name"] == "TODO_LIST":
-                    params = action.get("params", {})
-                    task_id = params.get("task_id", "")
-                    items = params.get("items", [])
-                    
-                    task = get_task(task_id)
-                    if task:
-                        task.set_todo_items(items)
-                        actions_data.append({
-                            "name": "TODO_LIST",
-                            "params": params,
-                            "result": {
-                                "task_id": task.id,
-                                "updated": True,
-                                "todo_items": task.to_dict()["todo_items"]
-                            }
-                        })
-                    else:
-                        actions_data.append({
-                            "name": "TODO_LIST",
-                            "params": params,
-                            "result": {
-                                "task_id": task_id,
-                                "updated": False,
-                                "error": "Task not found"
-                            }
-                        })
+
+            _process_actions(parsed_actions, actions_data)
+
+            # If we executed actions (aside from GET_TOOLS), loop back to LLM with results
+            actionable_results = [a for a in actions_data if a.get("name") != "GET_TOOLS"]
+            if actionable_results:
+                feedback_prompt = (
+                    "Previous user request:\n"
+                    f"{user_prompt}\n\n"
+                    "Action results just executed by Neo Leviathan:\n"
+                    f"{json.dumps(actionable_results, ensure_ascii=False)}\n\n"
+                    "Given these results, continue the task. Emit next actions (e.g., TODO_LIST updates, UPDATE_TODO, EXECUTE_COMMAND) if needed."
+                )
+
+                follow_text = _stream_llm(feedback_prompt, system_prompt)
+                if follow_text:
+                    parsed_follow = parse_actions_from_response(follow_text)
+                    follow_display = extract_clean_text(follow_text)
+                    _process_actions(parsed_follow, actions_data)
+                    if follow_display:
+                        display_text = follow_display
 
         if config.debug:
             response_obj = {"actions": actions_data, "chat": display_text}

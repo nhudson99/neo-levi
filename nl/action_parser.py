@@ -12,6 +12,9 @@ def parse_actions_from_response(text: str) -> List[Dict]:
     AI can emit actions in the response using JSON markers:
     <action type="CREATE_TASK" title="..." description="..."></action>
     <action type="TODO_LIST" task_id="..." items='[{"title": "...", "status": "..."}]'></action>
+    <action type="EXECUTE_COMMAND" command="..."></action>
+    <action type="UPDATE_TODO" task_id="..." todo_id="..." status="completed|in_progress|pending"></action>
+    <action type="COMPLETE_TASK" task_id="..."></action>
     
     Returns list of action dicts with 'name' and 'params'.
     """
@@ -60,6 +63,29 @@ def parse_actions_from_response(text: str) -> List[Dict]:
                 "params": {
                     "task_id": params.get("task_id", ""),
                     "items": params.get("items", []),
+                }
+            })
+        elif action_type == "EXECUTE_COMMAND":
+            actions.append({
+                "name": "EXECUTE_COMMAND",
+                "params": {
+                    "command": params.get("command", ""),
+                }
+            })
+        elif action_type == "UPDATE_TODO":
+            actions.append({
+                "name": "UPDATE_TODO",
+                "params": {
+                    "task_id": params.get("task_id", ""),
+                    "todo_id": params.get("todo_id", ""),
+                    "status": params.get("status", ""),
+                }
+            })
+        elif action_type == "COMPLETE_TASK":
+            actions.append({
+                "name": "COMPLETE_TASK",
+                "params": {
+                    "task_id": params.get("task_id", ""),
                 }
             })
     
